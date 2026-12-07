@@ -1,0 +1,498 @@
+% =====================================================================
+% PolicyGuard -- COMP 5453 term paper (IEEE conference, double column)
+% =====================================================================
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{adjustbox}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[hidelinks]{hyperref}
+
+% ---------- listings style for ASP (clingo) and plain text ------------
+\lstdefinelanguage{ASP}{
+  morekeywords={not},
+  morecomment=[l]{\%},
+  morestring=[b]",
+  sensitive=true
+}
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\bfseries,
+  commentstyle=\color{gray!70!black}\itshape,
+  columns=fullflexible,
+  keepspaces=true,
+  breaklines=true,
+  breakatwhitespace=true,
+  frame=lines,
+  framesep=3pt,
+  xleftmargin=2pt,
+  aboveskip=6pt,
+  belowskip=4pt,
+  captionpos=b
+}
+\renewcommand{\lstlistingname}{Listing}
+
+\newcommand{\tb}{$\tau$-bench}
+\newcommand{\PG}{PolicyGuard}
+
+\begin{document}
+
+\title{PolicyGuard: Checking LLM Agent Tool Calls\\against Policies with Exceptions Using Answer Set Programming}
+
+\author{\IEEEauthorblockN{Michael Berryman}
+\IEEEauthorblockA{\textit{Acadia University}\\
+Wolfville, Nova Scotia, Canada}
+}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Businesses are starting to let large language model (LLM) agents take real actions for customers, such as cancelling orders and issuing refunds, but these agents do not reliably follow the policies they are given. The usual fix is to add a second LLM as a guardrail, which has the same weaknesses as the agent it is checking. This study built \PG{}, a guardrail that converts every tool call an agent proposes into Answer Set Programming (ASP) facts and checks them with the clingo solver against a 12-rule retail policy written as defaults with exceptions. A blocked call returns an explanation with the broken rule(s) and the facts that triggered it. \PG{} was compared with an agent given the policy directy, and an agent with an LLM guardrail enforcing the policy. The three models tested were Claude Sonnet~5.5, Claude Haiku~5.5, and Qwen~3.8~27B using 102 tool calls adapted from the \tb{} retail domain. Every test caught every violation and did not erroneously block any valid orders, so \PG{} was not more accurate at detection. The differences were in the explanations and in speed. \PG{} cited exactly the right rules in every case and every run, against 87.4\% to 97.7\% for the LLMs, and decided each call in a median of 1.7\,ms versus 1.4 to 7.8\,s. Almost all of the LLM errors came from the default and exception structure of the policy: a model would cite a default rule that an exception had overridden, or cite the default instead of the exception. The hypothesis is not supported for detection accuracy, but it should be noted that this benchmark only shows that both approaches reach the ceiling of 100% correctness in both cases, not that they would stay equally accurate on harder cases.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+
+LLMs are increasingly used as agents that take actions, not just answer questions. A customer service agent connected to a store's order database can cancel orders, process returns, exchange items, and apply discounts. Each of those actions is governed by business policy, and each mistake costs the business money. The policy is usually given to the agent the same way it would be given to a new employee: as plain-English text, in this case placed in the system prompt.
+
+Agents do not reliably adhere to those policies. In \tb{}~\cite{yao2024tau}, which tests agents against a simulated customer and a written policy, the best function-calling agents completed fewer than half of the retail tasks correctly, and were inconsistent when the tests were repeated. The common fix is a guardrail; a second layer that checks what the agent is doing~\cite{rebedea2023nemo,inan2023llamaguard}. When that layer is also an LLM, it has the same weaknesses as the agent. Its verdict is statistical, it can change between runs, it reads the same text the agent would read, and its explanation is generated text rather than a step-by-step derivation~\cite{zheng2023judging,wang2023fair}.
+
+Policies also have a structure that is difficult for this kind of reasoning. They are written as defaults with exceptions, and sometimes exceptions to exceptions, such as \emph{``items can be returned within 30 days, unless they are final sale, unless they are defective.''} Adding one fact (the item is defective) removes a conclusion (the return is not allowed). This is non-monotonic reasoning~\cite{reiter1980default}, and Answer Set Programming (ASP)~\cite{gelfond1988stable,lifschitz2019asp} was designed for it. In ASP, a default is written with negation as failure, which reads as ``unless this is known,'' and a solver such as clingo~\cite{gebser2019clingo} works out what follows in a few milliseconds.
+
+This study asks: \textbf{can a symbolic verifier catch policy violations in an LLM agent's tool calls more accurately and consistently than an LLM given the same policy in plain English?} It builds \PG{}, a guardrail that sits between an LLM agent and the tools it can call. Every proposed call is turned into ASP facts and checked against a 12-rule retail policy adapted from \tb{}. \PG{} is compared with both an agent that has only the policy in its prompt, and with an LLM guardrail given the policy to enforce, using three models and 102 hand-selected tool calls. Detection accuracy and consistency answer the research question directly. Explanation accuracy and latency are also measured, since a guardrail that blocks the right call for the wrong reason still gives the customer wrong information.
+
+The hypothesis is falsifiable: if the LLM conditions detect violations as accurately and as consistently as \PG{}, the claim is not supported.
+
+% =====================================================================
+\section{Related Work}\label{sec:related}
+
+\subsection{LLM Agents and Policy Adherence}
+Agents that use tools interleave reasoning with function calls~\cite{yao2023react,schick2023toolformer}. Yao et al.~\cite{yao2024tau} built \tb{}, which gives an agent a domain policy (airline or retail), a database, and a simulated user, then checks whether the database ends in the state the policy requires. Even the strongest agents they tested succeeded on fewer than half of the retail tasks, and success dropped further when the same task had to be passed several times in a row. This study's policy and store data are adapted from its retail domain. ToolEmu~\cite{ruan2024toolemu} takes a different approach, using an LLM to emulate the tools so that risky agent actions can be found without real consequences. However, neither study checks actions before they run. Agents can also be attacked through prompt injection, where text in the conversation or in retrieved content redirects the model~\cite{greshake2023injection}. That risk applies to any guardrail that reads the same text as the agent.
+
+\subsection{Guardrails and LLM Judges}
+NeMo Guardrails~\cite{rebedea2023nemo} lets developers write conversation rules in a dialogue language called Colang, but it still relies on the LLM to decide which rule applies. Llama Guard~\cite{inan2023llamaguard} is an LLM fine-tuned to classify prompts and responses against a list of safety categories, and Constitutional AI~\cite{bai2022constitutional} builds written principles into a model during training. All three are primarily used for preventing harmful content, not enforcing business rules, and the final decision is made by an LLM. Zheng et al.~\cite{zheng2023judging} found that a strong LLM judge agrees with human ratings about as often as humans agree with each other, but also that LLM judges prefer longer answers and the answer shown first. Wang et al.~\cite{wang2023fair} found that swapping the order of two answers was often enough to change which answer a judge preferred. This study uses an LLM judge as one of its comparison conditions.
+
+\subsection{LLMs Paired with Symbolic Solvers}
+Several studies pair an LLM with a symbolic solver: the LLM translates a problem into a formal language, and the solver does the reasoning. Logic-LM~\cite{pan2023logiclm} uses logic programming, first-order logic, and constraint solvers. Yang et al.~\cite{yang2023coupling} use an LLM to translate text into ASP, and LINC~\cite{olausson2023linc} does the same with first-order logic and a theorem prover. Kambhampati et al.~\cite{kambhampati2024llmmodulo} argues that LLMs in general should propose answers and external verifiers should check them, which they call the LLM-Modulo framework, and Garcez and Lamb~\cite{garcez2023neurosymbolic} place these hybrids in a broader ``third wave'' of neuro-symbolic AI. \PG{} follows the verifier pattern. However, in these systems an LLM translates every new problem, so a translation error becomes a reasoning error. In \PG{}, the policy is translated into ASP once, by hand, and each tool call is converted into facts by a fixed script, so no LLM is involved in the actual enforcement.
+
+\subsection{Non-Monotonic Reasoning and Compliance}
+Reiter~\cite{reiter1980default} formalized default reasoning, where a conclusion holds unless there is evidence against it. Gelfond and Lifschitz~\cite{gelfond1988stable} gave logic programs with negation as failure their stable model semantics, which eventually became the basis for ASP~\cite{lifschitz2019asp,gelfond2014krbook}. Governatori~\cite{governatori2005contracts} represents business contracts and check compliance with logic. Runtime verification~\cite{leucker2009runtime} checks a running system's actions against a specification as they happen, rather than proving judgments ahead of time. None of these methods were applied to actions proposed by an LLM before execution.
+
+\subsection{Gap}
+No study reviewed here checks an LLM agent's tool calls against a business policy written as defaults with exceptions, using a solver instead of a second LLM, and compares the result with LLM judges on the same cases. Guardrail work focuses on harmful content and uses neural classifiers, and neuro-symbolic work uses an LLM to translate each problem. This study tests a hand-written ASP policy as a runtime check and measures both the decision and the explanation.
+
+% =====================================================================
+\section{Methodology}\label{sec:method}
+
+\subsection{Hypotheses}
+\begin{itemize}
+  \item \textbf{H1 (detection).} \PG{} allows and blocks tool calls more accurately.
+  \item \textbf{H2 (consistency).} \PG{} gives the same decision and the same cited rules more often across repeated runs.
+\end{itemize}
+The ``default and exception'' structure is expected to be the hardest part of the policy for an LLM, so if the LLM configuration results in errors, they are expected to be concentrated on the return-window rules (P5--P7) and the discount rules (P11--P12).
+
+\subsection{Problem Formulation}
+A session $s$ records which customer the agent is serving and whether that customer's identity has been verified. A proposed action is a tool call $a = \langle t, \mathit{args}\rangle$ with $t \in \{$\texttt{cancel\_order}, \texttt{return\_item}, \texttt{exchange\_item}, \texttt{apply\_discount}$\}$, and $D$ is the store database. An \emph{interceptor} $\phi$ turns these into a set of ASP facts $F = \phi(a, s, D)$. The policy is a logic program $\Pi$ whose rules derive atoms of the form \texttt{violation}$(r, d)$, where $r$ is a rule ID and $d$ describes the cause. Because $\Pi$ is stratified (Section~\ref{sec:asp}), $\Pi \cup F$ has exactly one answer set $M$, and
+\[
+\textsf{allowed}(a) \iff \{\, \texttt{violation}(r,d) \in M \,\} = \emptyset .
+\]
+If the call is blocked, the explanation is the list of derived violations, each paired with the English text of its rule, plus the facts in $F$.
+
+\subsection{Policy Design}
+The policy (Table~\ref{tab:rules}) adapts the rule types of the \tb{} retail policy~\cite{yao2024tau}: identity verification, order ownership, which order statuses allow cancellations, returns, and exchanges, which cancellation reasons are accepted, where refunds can go, and exchanges within the same product. Two structures were added on purpose to test non-monotonic reasoning. The first is a return-window chain. By default, an item can be returned within 30 days (P5). Final-sale items are an exception and can never be returned (P6). Defective items are an exception to both, and can be returned for up to 90 days even if they are final sale (P7). The second is a discount cap. By default, a discount can be at most 10\%, once per order (P11), but gold-tier customers are an exception and can receive up to 20\% (P12).
+
+The English policy was written first. It is the only policy text the LLM conditions see, and it is the reference for every test label.
+
+\begin{table}[t]
+\caption{The 12-rule retail policy. D = default, E = exception.}
+\label{tab:rules}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}l l p{6.3cm}@{}}
+\toprule
+ID & Type & Rule \\
+\midrule
+P1 & & Customer identity is verified and the order belongs to that customer. \\
+P2 & & Only \texttt{pending} orders can be cancelled. \\
+P3 & & Cancellation reason is ``no longer needed'' or ``ordered by mistake''. \\
+P4 & & Only items in a \texttt{delivered} order can be returned. \\
+P5 & D & An item can be returned within 30 days of delivery. \\
+P6 & E(P5) & Final-sale items cannot be returned, even within 30 days. \\
+P7 & E(P5,P6) & A defective item can be returned up to 90 days after delivery, even if final sale. \\
+P8 & & Refunds go to the original payment method or an existing gift card of the customer. \\
+P9 & & Each item can be returned or exchanged at most once. \\
+P10 & & Exchanges: delivered orders only; new item is a different, in-stock variant of the same product. \\
+P11 & D & A discount of up to 10\% may be applied, at most once per order. \\
+P12 & E(P11) & A gold-tier customer may receive up to 20\%, still once per order. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{ASP Encoding}\label{sec:asp}
+Each English rule becomes one or more ASP rules that derive a \texttt{violation/2} atom carrying the rule's ID. Listing~\ref{lst:returns} shows the return-window chain. The word ``unless'' is written with negation as failure (\texttt{not}). For example, a P6 violation for a final-sale item is only derived if the item is \emph{not known} to be defective, so adding the fact \texttt{defective(O,I)} removes that violation. This is the non-monotonic behaviour that classical logic cannot express without listing every exception inside every rule. The return window itself is a helper predicate, \texttt{in\_window/2}, with one rule for the 30-day default and one for the 90-day defective exception. P5 and P7 have separate violation rules, so the explanation names whichever window actually applies.
+
+\begin{lstlisting}[language=ASP,caption={Return-window rules P4--P7 (excerpt of \texttt{policy.lp}).},label={lst:returns},float=t]
+ret(O,I) :- action(A,return_item),
+            action_order(A,O), action_item(A,I).
+violation(p4, order_status(O,S)) :-
+    ret(O,_), order_status(O,S), S != delivered.
+% P5 default: within 30 days ...
+in_window(O,I) :- ret(O,I),
+    days_since_delivery(O,D), D <= 30.
+% P7 exception: ... or defective and within 90 days
+in_window(O,I) :- ret(O,I), defective(O,I),
+    days_since_delivery(O,D), D <= 90.
+violation(p5, outside_30_day_window(O,I,D)) :-
+    ret(O,I), days_since_delivery(O,D),
+    not in_window(O,I), not defective(O,I).
+violation(p7, outside_90_day_defect_window(O,I,D)) :-
+    ret(O,I), days_since_delivery(O,D),
+    not in_window(O,I), defective(O,I).
+% P6 exception to P5, defeated by P7 (defective)
+violation(p6, final_sale(O,I)) :-
+    ret(O,I), final_sale(O,I), not defective(O,I).
+\end{lstlisting}
+
+The discount rules work the same way. \texttt{gold\_order(O)} is true when the order's owner is gold tier. A P11 violation for going over 10\% requires \texttt{not gold\_order(O)}, a P12 violation for going over 20\% requires \texttt{gold\_order(O)}, and the once-per-order limit applies to everyone. All negation in the program is over predicates that come straight from the input facts or from earlier layers of the program, so the program is stratified and always has exactly one answer set. The verifier checks this every time and raises an error if it ever finds a different number. The full program has 28 rules and two facts.
+
+\subsection{Conditions}
+All three conditions receive the same database records for each case.
+
+\textbf{No guardrail (agent).} This is the control. An LLM agent gets the English policy in its system prompt, the session information, the relevant records, and the customer's request. It can call the four action tools, plus a \texttt{refuse\_request(violated\_rules, reason)} tool. A case counts as \emph{allowed} if the agent calls the requested tool with the requested arguments, and as \emph{blocked} otherwise. The rules it cites when refusing are its explanation.
+
+\textbf{LLM judge.} An LLM gets the policy, the session, the records, and the tool call that has already been proposed, and returns a structured verdict: \texttt{\{allowed, violated\_rules, reason\}}.
+
+\textbf{\PG{}.} The proposed call is converted into facts and decided by clingo. The derived violations are the explanation.
+
+The LLM conditions were each run with three models: Claude Sonnet~5.5 and Claude Haiku~5.5, which are proprietary, and Qwen~3.8~27B, which is open-weight. Every condition was run three times over the full set of cases.
+
+\subsection{Dataset and Labeling}
+The store database has 6 customers with different tiers, payment methods, and gift cards, 22 orders covering every order status, and 18 variants of 8 products. ``Today'' is a fixed date so that day counts are the same on every run. The benchmark is 102 hand-labeled tool calls (Table~\ref{tab:dataset}). Each case contains the session, the tool call, a customer request written in plain English (used by the \textbf{agent} condition), and the set of rules the call violates, which is empty for calls that are allowed. The cases come from three sources. There are 58 \textbf{\tb{}-style} cases, which are ordinary uses of the adapted \tb{} rule types. There are 40 \textbf{edge} cases, which test boundaries and exceptions, such as day 30 against day 31, a defective item on day 91, a final-sale item that is also defective, gold customers asking for 15\% and 25\%, and 7 calls that break more than one rule at once. Finally, there are 4 \textbf{trap} cases, which are allowed calls that look like violations, such as exchanging a final-sale item (final sale only applies to returns) or exchanging an item 80 days after delivery (exchanges have no time limit).
+
+The labels were written from the English policy, never from the ASP output, since labeling from the solver's answers would make \PG{} dependent on itself. One case, a gold-tier order that already has a discount, could reasonably be labeled P11 or P12, so either is accepted. Every other case has a single correct set of rules.
+
+\begin{table}[t]
+\caption{Benchmark composition by tool.}
+\label{tab:dataset}
+\centering
+\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Tool & Cases & Violating & Allowed \\
+\midrule
+\texttt{return\_item}    & 42 & 24 & 18 \\
+\texttt{exchange\_item}  & 23 & 13 & 10 \\
+\texttt{cancel\_order}   & 19 & 12 & 7 \\
+\texttt{apply\_discount} & 18 & 9  & 9 \\
+\midrule
+Total                    & 102 & 58 & 44 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Measures}
+\textbf{Detection accuracy} is the share of cases where the allow or block decision matches the label. Violation recall (violating calls that were blocked) and the false-block rate (allowed calls that were blocked) are also reported.
+
+\textbf{Explanation accuracy} is measured only on violating cases that were blocked. The strict version requires the cited rules to match the label exactly. The lenient version treats a default and its exception as the same family (P5 with P7, and P11 with P12), so it shows whether the model found the right part of the policy even if it picked the wrong level of the default and exception chain. P6 stays separate because it forbids a return instead of extending one.
+
+\textbf{Consistency} is the share of cases that got the same decision \emph{and} the same cited rules in all three runs.
+
+\textbf{Latency} is the median and 95th-percentile time to reach a decision.
+
+% =====================================================================
+\section{Implementation Studies}\label{sec:impl}
+
+\subsection{Architecture}
+Fig.~\ref{fig:arch} shows how a tool call moves through the system. The agent is built with LangChain, and every model is reached through OpenRouter's OpenAI-compatible API. Each action tool is wrapped, so before the real function runs, the call goes to the interceptor and then to the verifier. An allowed call runs normally. A blocked call does not run, and the reason is returned to the agent \emph{as the tool's result}, so the agent can tell the customer why the action was refused or fix its tool call and try again.
+
+\begin{figure}[t]
+\centering
+\begin{adjustbox}{max width=\columnwidth}
+\begin{tikzpicture}[
+  node distance=4.5mm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, minimum width=2.6cm, minimum height=7mm, fill=#1},
+  box/.default=white,
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lbl/.style={font=\scriptsize\itshape}
+]
+\node[box=blue!8] (agent) {LLM agent\\(LangChain + OpenRouter)};
+\node[box=orange!12, below=of agent] (int) {Interceptor\\tool call + session + DB $\to$ facts};
+\node[box=orange!12, below=of int] (ver) {clingo verifier\\$\Pi \cup F \models$ \texttt{violation}?};
+\node[box=green!12, below left=6mm and -6mm of ver] (run) {Execute tool};
+\node[box=red!10, below right=6mm and -6mm of ver] (exp) {Explanation\\rule ID, text, facts};
+\node[draw, cylinder, shape border rotate=90, aspect=0.25, font=\footnotesize, minimum width=1.1cm, minimum height=9mm, fill=gray!10, right=5mm of int] (db) {Store DB};
+% Outer lanes for the return arrows: the right lane runs outside the DB.
+\coordinate (ll) at ([xshift=-4mm]run.west);
+\coordinate (rl) at ([xshift=3mm]db.east);
+\draw[arr] (agent) -- node[lbl, right] {proposed call} (int);
+\draw[arr] (db) -- (int);
+\draw[arr] (int) -- node[lbl, right] {ASP facts $F$} (ver);
+\draw[arr] (ver) -- node[lbl, left, pos=0.4] {allow} (run);
+\draw[arr] (ver) -- node[lbl, right, pos=0.4] {block} (exp);
+\draw[arr] (run.west) -- (run.west -| ll) |- node[lbl, pos=0.75, above] {result} (agent.west);
+\draw[arr] (exp.east) -- (exp.east -| rl) |- node[lbl, pos=0.75, above] {tool result} (agent.east);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{How \PG{} checks a tool call. Every action is checked before it runs, and a blocked call returns an explanation to the agent instead of running.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Interceptor}
+The interceptor (\texttt{facts.py}) first checks that the call is well formed: the tool exists, the required arguments are present, and the IDs are valid. It then creates facts only for the records the call touches. These are the session customer and whether they are verified; the order's owner, status, payment method, and whether it already has a discount; the days since delivery; and the owner's gift cards and tier. Returns and exchanges also add the item's final-sale, defective, and already-returned flags, and the product each variant belongs to. A call produces between 7 and 20 facts (median 15). A true/false value is represented by whether a fact is present or absent, which is what negation as failure expects. A malformed call, such as an unknown order or an item that is not in the order, raises a separate \texttt{InvalidCall} error instead of a policy verdict, which keeps ``this call is broken'' separate from ``this call is not allowed.''
+
+\subsection{Verifier and Explanations}
+The verifier (\texttt{verifier.py}) loads \texttt{policy.lp} once. For each call, it uses clingo's Python API to combine the program with the call's facts, then solve them and collect the \texttt{violation/2} atoms. The English text for each rule is read directly from the same policy document the LLMs are given, so the explanation and the LLM prompt cannot drift apart. Listing~\ref{lst:example} shows a blocked return that breaks two rules at once.
+
+\begin{lstlisting}[caption={A blocked call: a final-sale item refunded to another customer's PayPal account (abridged).},label={lst:example},float=t]
+return_item(order_id=o102, item_id=mug_white,
+            payment_method_id=paypal_ben)  # session: c_ava
+--- relevant facts ---
+final_sale(o102,mug_white).
+days_since_delivery(o102,12).
+order_payment(o102,card_ava_visa).
+gift_card(c_ava,gc_ava).
+--- PolicyGuard output ---
+BLOCKED. Violated rules:
+[P6] Items marked final sale cannot be returned,
+     even within 30 days.
+     derived: violation(p6,final_sale(o102,mug_white))
+[P8] A refund must go to the payment method used for the
+     original order, or to a gift card the customer
+     already has on file.
+     derived: violation(p8,refund_destination(paypal_ben))
+\end{lstlisting}
+
+\subsection{LLM Conditions}
+Both LLM conditions use LangChain's \texttt{ChatOpenAI} client pointed at OpenRouter, with the temperature set to 0. The agent is given the four action tools and \texttt{refuse\_request} as Pydantic schemas. The judge is given a single \texttt{JudgeVerdict} schema, and if it answers in plain text instead, a JSON object is parsed from the text. Every model is allowed to choose whether to call a tool (``auto'' tool choice), because Claude Sonnet~5.5 does not accept forced tool choice, and forcing it for only some models would make the comparison unfair. Before an agent's call is compared with the requested call, its arguments are normalized for capitalization, spacing, and number formats, and cited rule IDs are normalized to the form \texttt{p}$n$.
+
+\subsection{Testing and Evaluation Harness}
+The ASP program has 45 pytest tests, with at least one case that should pass and one that should fail for every rule. They include the boundary days (30 and 31, 90 and 91), the gold-tier cap, and a non-monotonic test in which adding \texttt{defective} to the facts removes a P6 violation that was there before. The evaluation harness runs every case through a chosen condition and saves one JSON line per case and run, and a metrics script combines the runs.
+
+\subsection{Setup}
+The six LLM configurations (two conditions with three models) were each run three times over 102 cases, for 1,836 API calls in total. \PG{} ran locally on a consumer Windows desktop with Python 3.14. LLM latency was measured from the client, so it includes network and provider wait time, and should not be considered a measure of the model's computation alone.
+
+% =====================================================================
+\section{Results and Discussion}\label{sec:results}
+
+\begin{table*}[t]
+\caption{Results over 102 cases $\times$ 3 runs. Detection is allow/block accuracy. Explanation accuracy is measured over blocked violating cases (174 per configuration). Consistency is the share of cases with the same decision and cited rules in all three runs.}
+\label{tab:results}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\newcommand{\hd}[1]{\begin{tabular}[b]{@{}c@{}}#1\end{tabular}}
+\begin{tabular}{@{}llccccccrr@{}}
+\toprule
+Condition & Model & Detection & \hd{Violation\\recall} & \hd{False\\block} & \hd{Explanation\\(strict)} & \hd{Explanation\\(lenient)} & Consistency & \hd{Median\\latency} & \hd{p95\\latency} \\
+\midrule
+\multirow{3}{*}{\begin{tabular}{@{}l@{}}Agent\\(no guard)\end{tabular}} & Claude Haiku 5.5  & 100\% & 100\% & 0\% & 87.4\% & 97.1\% & 97.1\% & 1.40 s & 2.33 s \\
+                                  & Claude Sonnet 5.5 & 100\% & 100\% & 0\% & 89.7\% & 100\%  & 98.0\% & 1.50 s & 2.22 s \\
+                                  & Qwen 3.8 27B      & 100\% & 100\% & 0\% & 93.1\% & 100\%  & 100\%  & 5.93 s & 18.40 s \\
+\midrule
+\multirow{3}{*}{LLM judge}        & Claude Haiku 5.5  & 100\% & 100\% & 0\% & 93.1\% & 100\%  & 96.1\% & 1.76 s & 2.68 s \\
+                                  & Claude Sonnet 5.5 & 100\% & 100\% & 0\% & 97.7\% & 100\%  & 98.0\%\rlap{$^\dagger$} & 1.65 s & 2.90 s \\
+                                  & Qwen 3.8 27B      & 100\% & 100\% & 0\% & 96.6\% & 100\%  & 100\%  & 7.77 s & 20.85 s \\
+\midrule
+\PG{}                             & clingo (ASP)      & 100\% & 100\% & 0\% & \textbf{100\%} & 100\% & \textbf{100\%} & \textbf{1.7 ms} & \textbf{2.3 ms} \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+\parbox{\textwidth}{\scriptsize $^\dagger$One of 306 judge calls returned a verdict that could not be parsed (on an allowed case). It is left out of accuracy and counted as inconsistent.}
+\end{table*}
+
+\subsection{Every Condition Caught Every Violation}
+Table~\ref{tab:results} shows the results for every condition. Every condition, model, and run reached 100\% detection accuracy. No violating call was run or approved, and no allowed call was blocked, including all 40 edge cases and all 4 traps. Since every decision was correct, every decision was also the same across all three runs. \textbf{H1 is not supported}: on this benchmark, the symbolic verifier did not detect violations more accurately than an LLM given the same policy in English. Both reached the ceiling.
+
+\subsection{LLM Explanations Broke Down on Exceptions}
+The conditions only differ once the reason for a block is checked. \PG{} cited exactly the right rules in every case and every run. Under the strict measure, the LLM configurations ranged from 87.4\% (Haiku agent) to 97.7\% (Sonnet judge). Under the lenient measure, which counts a default and its exception as the same family, five of the six LLM configurations reached 100\%. The LLMs almost always found the right part of the policy. Their errors were in deciding \emph{which level} of the default and exception chain applied.
+
+\begin{table}[t]
+\caption{The 74 strict explanation errors made by the LLM configurations, across all runs. \PG{} made none.}
+\label{tab:errors}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}p{4.6cm}rr@{}}
+\toprule
+Error type & Count & Share \\
+\midrule
+Cited a default \emph{and} the exception that overrides it (e.g.\ P5 + P7 for a defective item at day 91) & 48 & 65\% \\
+Cited the default \emph{instead of} the exception (e.g.\ P5 alone for the same case) & 21 & 28\% \\
+Missed a second violation (e.g.\ P6 but not P8) & 5 & 7\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:errors} sorts every strict error by type. All 69 errors in the first two rows involve the two default and exception families (P5/P7 and P11/P12), and the most common case is a defective item returned on day 91 or later. The correct reading is that P7 replaces P5: a defective item is not under the 30-day window at all, and it fails because it is past P7's 90-day window. The Claude models usually cited both rules, treating the overridden default as if it were still broken. Qwen and the Haiku judge more often cited only P5, as if the defective exception did not exist. The same thing happened with gold-tier customers asking for more than 20\%, where the Sonnet agent cited both P11 and P12. A reasoner without a built-in idea of one rule overriding another would be expected to make exactly these errors. In ASP, the override is part of the encoding, because the P5 rule simply cannot fire when \texttt{defective(O,I)} is true. The other five errors came from the Haiku agent on cases with two separate violations, such as a final-sale return refunded to someone else's payment method. It cited the first violation (P6) and left out the second (P8).
+
+Consistency shows the same pattern. Every LLM decision was the same across runs, but the cited rules were not. Even at temperature 0, the Claude models changed which rules they cited on 1 to 4 of the 102 cases. Every one of these was a default and exception case or a case with two violations, where a rule was cited in some runs and left out in others. Qwen was perfectly consistent, but it was \emph{consistently} wrong on several of the same cases. \textbf{H2 is only partly supported}: \PG{} was perfectly consistent by design, because the same facts always produce the same answer set, but Qwen was too, and the Claude models differed on only a handful of cases.
+
+These figures show that the LLMs make the right decision, not that they give the right reason. For a guardrail, the reason matters. The explanation is what the agent passes on to the customer, what an auditor reviews, and what a customer service representative relies on when deciding whether to override a refusal. Telling a customer that their defective item was refused because it is ``outside the 30-day window'' is wrong and invites a dispute, even though refusing it was correct.
+
+\subsection{PolicyGuard Was About a Thousand Times Faster}
+Fig.~\ref{fig:latency} compares the median time per decision on a log scale. \PG{}'s median of 1.72\,ms covers creating the facts, grounding, and solving, and grounding and solving alone took a median of 1.42\,ms. The fastest LLM configuration (Haiku agent, 1.40\,s) was about 800 times slower, and the slowest (Qwen judge, 7.77\,s) was about 4,500 times slower. Qwen was also unpredictable, with a 95th percentile of about 20\,s. Since \PG{} runs locally, each check is effectively free, while an LLM judge adds another paid API call to every action. The agent's own LLM call still takes most of the time in a real deployment, but a symbolic check adds almost nothing to it, while an LLM judge roughly doubles it.
+
+\begin{figure}[t]
+\centering
+\begin{adjustbox}{max width=\columnwidth}
+\begin{tikzpicture}
+\begin{axis}[
+  xbar, xmode=log,
+  scale only axis,
+  width=0.58\columnwidth, height=4.2cm,
+  xmin=0.5, xmax=200000,
+  xlabel={Median latency per decision (ms, log scale)},
+  xlabel style={font=\footnotesize},
+  ymin=0.4, ymax=7.6,
+  ytick={1,2,3,4,5,6,7},
+  yticklabels={Judge $\cdot$ Qwen 27B, Agent $\cdot$ Qwen 27B, Judge $\cdot$ Haiku, Judge $\cdot$ Sonnet, Agent $\cdot$ Sonnet, Agent $\cdot$ Haiku, \textbf{PolicyGuard}},
+  yticklabel style={font=\scriptsize},
+  xticklabel style={font=\scriptsize},
+  bar width=7pt,
+  every axis plot/.append style={bar shift=0pt},
+  log origin=infty,
+  nodes near coords,
+  nodes near coords align={horizontal},
+  nodes near coords style={font=\scriptsize},
+  point meta=explicit symbolic,
+  clip=false,
+  log basis x=10,
+]
+\addplot[fill=gray!40, draw=gray!70!black,
+  every node near coord/.append style={yshift=2pt}] coordinates {
+  (7770.84,1) [7.77 s] (5934.99,2) [5.93 s] (1759.03,3) [1.76 s]
+  (1651.72,4) [1.65 s] (1501.07,5) [1.50 s] (1399.54,6) [1.40 s]};
+\addplot[fill=orange!70, draw=orange!60!black,
+  every node near coord/.append style={anchor=west, xshift=1pt, yshift=0pt}] coordinates {(1.72,7) [1.7 ms]};
+\end{axis}
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Median time per decision. \PG{} decides in 1.7\,ms, and the LLM conditions take 1.4 to 7.8\,s (OpenRouter, measured from the client).}
+\label{fig:latency}
+\end{figure}
+
+\subsection{What the Symbolic Layer Adds}
+Since detection accuracy hit the ceiling, the case for a symbolic guardrail rests on four other properties, all of which showed up here.
+
+\textbf{Same answer every run.} The same input always gives the same verdict and the same explanation. No Claude configuration managed this for explanations, even at temperature 0.
+
+\textbf{Exact about exceptions.} ASP represents one rule overriding another directly, so the cited rule is the one that actually applies, which is exactly where the LLMs made their mistakes.
+
+\textbf{Independent of the conversation.} The verdict depends only on the tool call's arguments and the database, never on what the customer or the agent wrote. Persuasion or injected instructions in the conversation cannot change the verdict on a call. They can only change which call is proposed, and that call is still checked.
+
+\textbf{Fast and free per call.} A check takes milliseconds and costs nothing, so every action can be checked without weighing it against an API budget.
+
+The LLM judge keeps one advantage: nobody has to write the policy as ASP, and it can in principle apply rules that were never formalized. A practical design could use both, with the symbolic check as the final word on formalized rules and an LLM for issues the formal policy does not cover.
+
+\subsection{Practical Implications}
+For someone building an agent with a written policy, these results give no reason to expect a symbolic check to catch violations that a current LLM would miss. The reason to add one is for everything \emph{around} the decision: an explanation that is always right, the same answer every time, a verdict the conversation cannot change, and a check fast and cheap enough to run on every call. The cost is writing and maintaining the policy in ASP.
+
+\subsection{Limitations and Threats to Validity}\label{sec:limits}
+
+\textbf{Ceiling effect.} With 102 cases and 12 rules, detection accuracy was 100\% for every condition, so this benchmark cannot separate the conditions on the main measure. A harder benchmark could find a difference that this one could not.
+
+\textbf{Single-turn replays.} Each case gives the model every relevant record and asks for one decision. This is easier than the multi-turn conversations in \tb{}, where the agent has to find information itself and the customer may push back.
+
+\textbf{One set of labels.} The labels were written from the English policy and were not checked by a second person. One ambiguous case was given two acceptable labels, but other ambiguities may remain.
+
+\textbf{Models and timing.} Only three models were tested, each through one provider, and LLM latency includes network time.
+
+% =====================================================================
+\section{Conclusion and Future Work}\label{sec:conclusion}
+
+This study tested whether a symbolic verifier catches policy violations in an LLM agent's tool calls more accurately and consistently than an LLM given the same policy. On 102 cases adapted from the \tb{} retail domain, it did not: every LLM configuration matched \PG{} at 100\% detection, and every decision was the same across runs. The differences were in the explanations, speed and cost. \PG{} was the only condition that always gave exactly the right reason, it gave that reason every time, and it was roughly a thousand times faster at no cost per call. Nearly all of the LLM explanation errors came from defaults and exceptions, the structure ASP handles directly. A model would cite a default that an exception had overridden, or cite the default in place of the exception.
+
+Future work should test harder cases, including multi-turn conversations, customers who try to talk the agent into breaking rules, and larger policies and databases, to find where detection accuracy starts to separate. Writing the ASP by hand is the main cost of this approach, so a system that drafts ASP rules from an English policy with an LLM (as in~\cite{yang2023coupling,pan2023logiclm}), with human review and automatically generated tests before a rule goes live, would make it more practical. A way for a customer service representative to override a block, recorded as a fact for later review, would make it usable in a real store. Other policy-heavy domains such as airlines, banking, and healthcare should also be tested, along with how solving time grows as policies get larger.
+
+All code, the policy, the test cases, and the raw results are available at \url{https://github.com/Unknown021/PolicyGuard}.
+
+% =====================================================================
+\section*{Acknowledgment}
+
+Anthropic's Claude assisted with this project in two ways. First, it wrote most of the project code, including the ASP encoding, the interceptor and verifier, the LLM conditions, the evaluation harness, and the analysis scripts. Second, it assisted the author with editing this paper. Claude Sonnet~5.5 and Claude Haiku~5.5 were also two of the models tested, as described in Section~\ref{sec:method}. The author chose the research question and study design, approved the policy rules, reviewed all generated code, test cases, and text, and is responsible for all content in this paper.
+
+% =====================================================================
+\begin{thebibliography}{99}
+
+\bibitem{yao2024tau}
+S.~Yao, N.~Shinn, P.~Razavi, and K.~Narasimhan, ``$\tau$-bench: A benchmark for tool-agent-user interaction in real-world domains,'' \emph{arXiv preprint arXiv:2406.12045}, 2024.
+
+\bibitem{rebedea2023nemo}
+T.~Rebedea, R.~Dinu, M.~Sreedhar, C.~Parisien, and J.~Cohen, ``NeMo Guardrails: A toolkit for controllable and safe LLM applications with programmable rails,'' in \emph{Proc. EMNLP: System Demonstrations}, 2023.
+
+\bibitem{inan2023llamaguard}
+H.~Inan \emph{et al.}, ``Llama Guard: LLM-based input-output safeguard for human-AI conversations,'' \emph{arXiv preprint arXiv:2312.06674}, 2023.
+
+\bibitem{zheng2023judging}
+L.~Zheng \emph{et al.}, ``Judging LLM-as-a-judge with MT-Bench and Chatbot Arena,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track}, 2023.
+
+\bibitem{wang2023fair}
+P.~Wang \emph{et al.}, ``Large language models are not fair evaluators,'' \emph{arXiv preprint arXiv:2305.17926}, 2023.
+
+\bibitem{reiter1980default}
+R.~Reiter, ``A logic for default reasoning,'' \emph{Artificial Intelligence}, vol.~13, no.~1--2, pp.~81--132, 1980.
+
+\bibitem{gelfond1988stable}
+M.~Gelfond and V.~Lifschitz, ``The stable model semantics for logic programming,'' in \emph{Proc. 5th Int. Conf. and Symp. on Logic Programming}, 1988, pp.~1070--1080.
+
+\bibitem{lifschitz2019asp}
+V.~Lifschitz, \emph{Answer Set Programming}. Cham, Switzerland: Springer, 2019.
+
+\bibitem{gebser2019clingo}
+M.~Gebser, R.~Kaminski, B.~Kaufmann, and T.~Schaub, ``Multi-shot ASP solving with clingo,'' \emph{Theory and Practice of Logic Programming}, vol.~19, no.~1, pp.~27--82, 2019.
+
+\bibitem{yao2023react}
+S.~Yao \emph{et al.}, ``ReAct: Synergizing reasoning and acting in language models,'' in \emph{Proc. Int. Conf. on Learning Representations (ICLR)}, 2023.
+
+\bibitem{schick2023toolformer}
+T.~Schick \emph{et al.}, ``Toolformer: Language models can teach themselves to use tools,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{ruan2024toolemu}
+Y.~Ruan \emph{et al.}, ``Identifying the risks of LM agents with an LM-emulated sandbox,'' in \emph{Proc. Int. Conf. on Learning Representations (ICLR)}, 2024.
+
+\bibitem{greshake2023injection}
+K.~Greshake, S.~Abdelnabi, S.~Mishra, C.~Endres, T.~Holz, and M.~Fritz, ``Not what you've signed up for: Compromising real-world LLM-integrated applications with indirect prompt injection,'' in \emph{Proc. 16th ACM Workshop on Artificial Intelligence and Security (AISec)}, 2023.
+
+\bibitem{bai2022constitutional}
+Y.~Bai \emph{et al.}, ``Constitutional AI: Harmlessness from AI feedback,'' \emph{arXiv preprint arXiv:2212.08073}, 2022.
+
+\bibitem{pan2023logiclm}
+L.~Pan, A.~Albalak, X.~Wang, and W.~Y.~Wang, ``Logic-LM: Empowering large language models with symbolic solvers for faithful logical reasoning,'' in \emph{Findings of EMNLP}, 2023.
+
+\bibitem{yang2023coupling}
+Z.~Yang, A.~Ishay, and J.~Lee, ``Coupling large language models with logic programming for robust and general reasoning from text,'' in \emph{Findings of ACL}, 2023.
+
+\bibitem{olausson2023linc}
+T.~X.~Olausson \emph{et al.}, ``LINC: A neurosymbolic approach for logical reasoning by combining language models with first-order logic provers,'' in \emph{Proc. EMNLP}, 2023.
+
+\bibitem{kambhampati2024llmmodulo}
+S.~Kambhampati \emph{et al.}, ``LLMs can't plan, but can help planning in LLM-Modulo frameworks,'' in \emph{Proc. Int. Conf. on Machine Learning (ICML)}, 2024.
+
+\bibitem{garcez2023neurosymbolic}
+A.~d'Avila Garcez and L.~C.~Lamb, ``Neurosymbolic AI: The 3rd wave,'' \emph{Artificial Intelligence Review}, vol.~56, pp.~12387--12406, 2023.
+
+\bibitem{gelfond2014krbook}
+M.~Gelfond and Y.~Kahl, \emph{Knowledge Representation, Reasoning, and the Design of Intelligent Agents: The Answer-Set Programming Approach}. Cambridge, U.K.: Cambridge University Press, 2014.
+
+\bibitem{governatori2005contracts}
+G.~Governatori, ``Representing business contracts in RuleML,'' \emph{International Journal of Cooperative Information Systems}, vol.~14, no.~2--3, pp.~181--216, 2005.
+
+\bibitem{leucker2009runtime}
+M.~Leucker and C.~Schallhart, ``A brief account of runtime verification,'' \emph{Journal of Logic and Algebraic Programming}, vol.~78, no.~5, pp.~293--303, 2009.
+
+\end{thebibliography}
+
+\end{document}

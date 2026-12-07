@@ -1,0 +1,128 @@
+{
+  "agent|anthropic_claude-haiku-5.5": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 87.4,
+    "explanation_lenient": 97.1,
+    "consistency": 97.1,
+    "latency_median_ms": 1399.54,
+    "latency_p95_ms": 2333.39,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "agent|anthropic_claude-sonnet-5.5": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 89.7,
+    "explanation_lenient": 100.0,
+    "consistency": 98.0,
+    "latency_median_ms": 1501.07,
+    "latency_p95_ms": 2218.98,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "agent|qwen_qwen3.8-27b": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 93.1,
+    "explanation_lenient": 100.0,
+    "consistency": 100.0,
+    "latency_median_ms": 5934.99,
+    "latency_p95_ms": 18395.22,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "judge|anthropic_claude-haiku-5.5": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 93.1,
+    "explanation_lenient": 100.0,
+    "consistency": 96.1,
+    "latency_median_ms": 1759.03,
+    "latency_p95_ms": 2684.52,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "judge|anthropic_claude-sonnet-5.5": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 1,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 97.7,
+    "explanation_lenient": 100.0,
+    "consistency": 98.0,
+    "latency_median_ms": 1651.72,
+    "latency_p95_ms": 2902.52,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "judge|qwen_qwen3.8-27b": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 96.6,
+    "explanation_lenient": 100.0,
+    "consistency": 100.0,
+    "latency_median_ms": 7770.84,
+    "latency_p95_ms": 20853.8,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  },
+  "policyguard|-": {
+    "runs": 3,
+    "decisions": 306,
+    "errors": 0,
+    "detection_accuracy": 100.0,
+    "violation_recall": 100.0,
+    "false_block_rate": 0.0,
+    "explanation_accuracy": 100.0,
+    "explanation_lenient": 100.0,
+    "consistency": 100.0,
+    "latency_median_ms": 1.72,
+    "latency_p95_ms": 2.34,
+    "accuracy_by_source": {
+      "edge": 100.0,
+      "tau": 100.0,
+      "trap": 100.0
+    }
+  }
+}
